@@ -981,6 +981,113 @@ def test_a_weekend_slot_is_still_never_due():
     ) == []
 
 
+def jst(month, day, hour, minute=0):
+    return datetime(2026, month, day, hour, minute, tzinfo=JST)
+
+
+def test_a_morning_run_catches_up_a_close_nobody_observed():
+    """2026-12-01〜12-03: GitHub delivered one run a day, each before 17:00 JST.
+
+    Every one of them planned nothing, so three business days passed with no
+    observation and a green workflow. The last success was 11/30 17:29. The run
+    on 12/02 07:42 is the first that can see 12/01's disclosures, so it is due.
+    """
+    row = normal_day_target()
+    successes = {row["monitor_target_id"]: jst(11, 30, 17, 29).isoformat()}
+    assert active_target_plan(
+        [row], planned_at=jst(12, 2, 7, 42), last_success_times=successes
+    ) == [row]
+
+
+def test_a_morning_run_is_not_due_when_the_previous_close_was_observed():
+    """12/01 11:14 with 11/30 17:29 observed: nothing was missed, so it waits."""
+    row = normal_day_target()
+    successes = {row["monitor_target_id"]: jst(11, 30, 17, 29).isoformat()}
+    assert active_target_plan(
+        [row], planned_at=jst(12, 1, 11, 14), last_success_times=successes
+    ) == []
+    # 16:59 is still before the close; 17:00 is the ordinary post-close run.
+    assert active_target_plan(
+        [row], planned_at=jst(12, 1, 16, 59), last_success_times=successes
+    ) == []
+    assert active_target_plan(
+        [row], planned_at=jst(12, 1, 17, 0), last_success_times=successes
+    ) == [row]
+
+
+def test_a_catch_up_is_taken_once_and_does_not_eat_the_same_day_close():
+    """After the morning catch-up, a second morning run waits; the evening still runs."""
+    row = normal_day_target()
+    caught_up = {row["monitor_target_id"]: jst(12, 2, 7, 43).isoformat()}
+    assert active_target_plan(
+        [row], planned_at=jst(12, 2, 11, 30), last_success_times=caught_up
+    ) == []
+    assert active_target_plan(
+        [row], planned_at=jst(12, 2, 21, 30), last_success_times=caught_up
+    ) == [row]
+
+
+def test_monday_morning_catches_up_a_missed_friday_close():
+    """12/04 is a Friday, 12/07 a Monday. The weekend slots stay silent."""
+    row = normal_day_target()
+    thursday = {row["monitor_target_id"]: jst(12, 3, 17, 30).isoformat()}
+    for weekend in (jst(12, 5, 8, 17), jst(12, 6, 22, 34)):
+        assert active_target_plan([row], planned_at=weekend, last_success_times=thursday) == []
+    assert active_target_plan(
+        [row], planned_at=jst(12, 7, 7, 47), last_success_times=thursday
+    ) == [row]
+    friday = {row["monitor_target_id"]: jst(12, 4, 22, 53).isoformat()}
+    assert active_target_plan(
+        [row], planned_at=jst(12, 7, 7, 47), last_success_times=friday
+    ) == []
+
+
+def test_without_state_a_morning_run_never_catches_up():
+    """No readable state names no missed day, so the request rate cannot widen."""
+    row = normal_day_target()
+    for successes in (None, {}, {row["monitor_target_id"]: "not-a-time"}):
+        assert active_target_plan(
+            [row], planned_at=jst(12, 2, 7, 42), last_success_times=successes
+        ) == []
+
+
+# Start times of the scheduled runs GitHub actually delivered, 2026-11-30 to
+# 12-07 (JST), from the run list.
+DELIVERED_RUNS = [
+    (11, 30, 7, 41), (11, 30, 17, 29), (12, 1, 11, 14), (12, 2, 7, 42), (12, 3, 6, 37),
+    (12, 4, 10, 8), (12, 4, 22, 53), (12, 5, 8, 17), (12, 5, 16, 52), (12, 6, 2, 15),
+    (12, 6, 10, 43), (12, 6, 22, 34), (12, 7, 7, 47), (12, 7, 17, 20),
+]
+
+
+def test_the_week_github_delivered_one_run_a_day_stays_under_the_stale_threshold():
+    """Replay the delivered runs. Before: 11/30 17:29 to 12/04 22:53 unobserved.
+
+    That is 101 hours against a 60-hour limit, so a resumed target would have
+    stopped again. With the catch-up, each morning run observes and the longest
+    gap is 38 hours 13 minutes.
+    """
+    row = normal_day_target()
+    key = row["monitor_target_id"]
+    last = jst(11, 27, 23, 0)
+    observed, worst = [], timedelta()
+    for stamp in DELIVERED_RUNS:
+        at = jst(*stamp)
+        if active_target_plan([row], planned_at=at, last_success_times={key: last.isoformat()}):
+            assessment = assess_stale_gap(
+                last_success_at=last, reference_time=at, schedule_profile="prospective_event_v1"
+            )
+            assert not assessment.is_stale, (stamp, assessment.age)
+            worst = max(worst, assessment.age)
+            observed.append(stamp)
+            last = at
+    assert observed == [
+        (11, 30, 17, 29), (12, 2, 7, 42), (12, 3, 6, 37), (12, 4, 10, 8),
+        (12, 4, 22, 53), (12, 7, 17, 20),
+    ]
+    assert worst == timedelta(hours=38, minutes=13)
+
+
 def test_a_committed_bundle_carries_one_target_and_still_validates():
     """Bundle validation sees one row; its schedule source is absent by design."""
     row = dict(load_registry(PRODUCTION_REGISTRY)[0])
@@ -1708,6 +1815,35 @@ def test_the_recheck_still_lets_the_first_run_of_the_day_through(tmp_path, capsy
 def test_the_recheck_uses_the_same_close_rule_as_the_plan(tmp_path, capsys):
     """大引け前の成功は、再判定でもその日を終わらせない。"""
     assert recheck(tmp_path, capsys, "2026-09-02T01:00:00+00:00", "2026-09-02T21:45:00+09:00") is True
+
+
+def test_the_recheck_before_the_close_looks_at_the_previous_business_day(tmp_path, capsys):
+    """17時より前の再判定は、前の営業日の大引け後を誰かが見たかで決める（ERS-ADR-0086）。"""
+
+    def decide(last_success):
+        previous = tmp_path / "previous"
+        previous.mkdir(exist_ok=True)
+        (previous / "checkpoint.json").write_text(
+            json.dumps({"monitor_target_id": "ICECO_TDNET_INDEX", "last_success_at": last_success}),
+            encoding="utf-8",
+        )
+        # 2026-09-02 is a Wednesday.
+        recheck_due(PRODUCTION_REGISTRY, "ICECO_TDNET_INDEX", previous, "2026-09-02T07:42:00+09:00")
+        result = json.loads(capsys.readouterr().out)
+        return result["due"], result["reason"]
+
+    # 09-01 17:30 JST covers the previous close.
+    assert decide("2026-09-01T08:30:00+00:00") == (
+        False,
+        "previous business day's close already observed",
+    )
+    # 08-31 17:30 JST does not: nobody observed 09-01's close.
+    assert decide("2026-08-31T08:30:00+00:00") == (
+        True,
+        "catching up the previous business day's close",
+    )
+    # A concurrent run that caught up at 07:40 stops the duplicate request.
+    assert decide("2026-09-01T22:40:00+00:00")[0] is False
 
 
 def test_the_recheck_keeps_an_open_event_window_open(tmp_path, capsys):
