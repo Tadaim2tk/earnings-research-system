@@ -102,9 +102,13 @@ def _is_due(target: Dict[str, str], planned_at: datetime, last_success: str = ""
     # またいだ実行で午前中に成功していると、日付だけを比べる書き方では
     # 大引け後の観測が消え、15:30の開示が翌営業日まで見えなくなる。
     # 17時という条件は、それを見るために置いてある。
-    if observed.date() == local.date() and observed.hour >= NORMAL_DAY_HOUR:
-        return False
-    return local.hour >= NORMAL_DAY_HOUR
+    #
+    # **17時より前の実行は、前の営業日の大引け後が誰にも観測されていないときだけ
+    # 走る（ERS-ADR-0086）。** 2026-12-01〜12-03 は GitHub が出す実行が1日1回に減り、
+    # その1回が朝だったので、3営業日続けて誰も観測しなかった。「17時以降に始まる
+    # 実行が毎日ある」という前提が外れた。朝の1回が、前の日のぶんを拾う。
+    # 前の日が観測済みなら、いままでどおり大引けまで待つ。
+    return observed < _latest_close(local)
 
 
 def event_window_open(target: Dict[str, str], planned_at: datetime) -> bool:
@@ -132,7 +136,10 @@ def event_window_open(target: Dict[str, str], planned_at: datetime) -> bool:
 
 
 def observed_after_the_close(last_success: str, planned_at: datetime) -> Optional[bool]:
-    """同じ日の大引け後に成功しているか。分からなければ None。
+    """いちばん新しい大引け（`_latest_close`）の後に成功しているか。分からなければ None。
+
+    17時以降なら今日の大引け、17時より前なら前の営業日の大引けを見る。
+    plan の通常日の判定と同じ規則である（ERS-ADR-0086）。
 
     **空文字も読めない文字列も None にする。** どちらも「どの日に観測できたか」を
     言っていない。呼ぶ側が、分からない場合をどちらへ倒すか決める。
@@ -140,8 +147,27 @@ def observed_after_the_close(last_success: str, planned_at: datetime) -> Optiona
     observed = _local_datetime(last_success)
     if observed is None:
         return None
+    return observed >= _latest_close(planned_at.astimezone(JST))
+
+
+def catches_up_a_missed_close(planned_at: datetime) -> bool:
+    """この時刻の観測が、前の営業日のぶんの拾い直しに当たるか（記録の文言を選ぶため）。"""
     local = planned_at.astimezone(JST)
-    return observed.date() == local.date() and observed.hour >= NORMAL_DAY_HOUR
+    return _latest_close(local).date() != local.date()
+
+
+def _latest_close(local: datetime) -> datetime:
+    """``local``（JST）の時点で、観測されているべきいちばん新しい大引け後の時刻。
+
+    営業日の17時以降なら、その日の17時。それより前（と土日）は、直前の営業日の17時。
+    祝日は見ない——通常日の判定がもともと曜日だけで決めているのに合わせる。
+    """
+    day = local.date()
+    if local.weekday() >= 5 or local.hour < NORMAL_DAY_HOUR:
+        day -= timedelta(days=1)
+        while day.weekday() >= 5:
+            day -= timedelta(days=1)
+    return datetime(day.year, day.month, day.day, NORMAL_DAY_HOUR, tzinfo=JST)
 
 
 def _local_datetime(value: str) -> Optional[datetime]:

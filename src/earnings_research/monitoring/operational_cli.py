@@ -20,6 +20,7 @@ from earnings_research.monitoring.operations import execute_live_run, execute_of
 from earnings_research.monitoring.persistence import artifact_name, verify_bundle, verify_uploaded_bundle
 from earnings_research.monitoring.registry import (
     active_target_plan,
+    catches_up_a_missed_close,
     event_window_open,
     find_target,
     load_registry,
@@ -144,6 +145,12 @@ def recheck_due(
             observed = observed_after_the_close(last_success, planned)
             if observed is None:
                 due, reason = True, "no committed state at recheck"
+            elif catches_up_a_missed_close(planned):
+                # 17時より前（ERS-ADR-0086）。見るのは前の営業日の大引け後。
+                if observed:
+                    due, reason = False, "previous business day's close already observed"
+                else:
+                    due, reason = True, "catching up the previous business day's close"
             elif observed:
                 due, reason = False, "already observed after the close today"
             else:
